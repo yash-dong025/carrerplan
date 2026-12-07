@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import secrets
+import platform
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
@@ -87,6 +88,14 @@ def require_api_token(
 V1_AUTH = [Depends(require_api_token)]
 
 
+def require_mac_session() -> None:
+    if platform.system() != "Darwin":
+        raise HTTPException(status_code=409, detail={"error": "Work Session is Mac-only"})
+
+
+MAC_SESSION_AUTH = V1_AUTH + [Depends(require_mac_session)]
+
+
 def handle(error: DomainError) -> HTTPException:
     return HTTPException(status_code=error.status_code, detail={"error": str(error)})
 
@@ -118,29 +127,32 @@ def get_dashboard(day: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\
     return result
 
 
-@app.get("/v1/session", dependencies=V1_AUTH)
+@app.get("/v1/session", dependencies=MAC_SESSION_AUTH)
 def get_session() -> dict[str, Any]:
     return {**service.session(), "platform": "mac", "live_sends_enabled": False}
 
 
-@app.put("/v1/session", dependencies=V1_AUTH)
+@app.put("/v1/session", dependencies=MAC_SESSION_AUTH)
 def put_session(request: SessionUpdate) -> dict[str, Any]:
     return {**service.update_session(request.interval_minutes), "platform": "mac", "live_sends_enabled": False}
 
 
-@app.post("/v1/session/start", dependencies=V1_AUTH)
+@app.post("/v1/session/start", dependencies=MAC_SESSION_AUTH)
 def start_session() -> dict[str, Any]:
-    session = service.start_session()
-    immediate = service.run_session(["jobs", "freelance", "inbox"], f"session-start-{session['revision']}")
-    return {**session, **immediate, "platform": "mac", "live_sends_enabled": False}
+    try:
+        session = service.start_session()
+        immediate = service.run_session(["jobs", "freelance", "inbox"], f"session-start-{session['revision']}")
+        return {**session, **immediate, "platform": "mac", "live_sends_enabled": False}
+    except DomainError as error:
+        raise handle(error)
 
 
-@app.post("/v1/session/pause", dependencies=V1_AUTH)
+@app.post("/v1/session/pause", dependencies=MAC_SESSION_AUTH)
 def pause_session() -> dict[str, Any]:
     return {**service.pause_session(), "platform": "mac", "live_sends_enabled": False}
 
 
-@app.post("/v1/session/run", dependencies=V1_AUTH)
+@app.post("/v1/session/run", dependencies=MAC_SESSION_AUTH)
 def run_session(request: SessionRunRequest) -> dict[str, Any]:
     try:
         result = service.run_session(request.pipelines, request.idempotency_key)
@@ -150,7 +162,7 @@ def run_session(request: SessionRunRequest) -> dict[str, Any]:
         raise handle(error)
 
 
-@app.post("/v1/session/run/{pipeline}", dependencies=V1_AUTH)
+@app.post("/v1/session/run/{pipeline}", dependencies=MAC_SESSION_AUTH)
 def run_session_pipeline(pipeline: Literal["jobs", "freelance", "inbox"], request: SessionRunRequest | None = None) -> dict[str, Any]:
     try:
         result = service.run_session([pipeline], request.idempotency_key if request else None)

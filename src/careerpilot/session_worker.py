@@ -12,6 +12,7 @@ import time
 from datetime import datetime, timezone
 
 from .service import CareerPilotService
+from .storage import Store
 
 
 def tick(service: CareerPilotService) -> dict | None:
@@ -32,7 +33,8 @@ def main() -> int:
     parser.add_argument("--poll-seconds", type=int, default=15)
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
-    service = CareerPilotService()
+    # Worker attaches to active API state. It must not reset session to Idle.
+    service = CareerPilotService(Store(reset_session=False))
     while True:
         tick(service)
         if args.once:

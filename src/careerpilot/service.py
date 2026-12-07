@@ -24,6 +24,8 @@ class CareerPilotService:
     def run(self, pipeline: str, run_key: str, trigger: str = "manual") -> dict[str, Any]:
         if pipeline not in {"jobs", "freelance", "inbox"}:
             raise DomainError("pipeline must be jobs, freelance, or inbox", 422)
+        if self.session().get("state") == "paused":
+            raise DomainError("work session is paused", 409)
         existing = self.store.get_run_by_key(run_key)
         if existing:
             return {**existing, "idempotent_replay": True}
@@ -72,7 +74,8 @@ class CareerPilotService:
             )
             self.store.add_audit(connection, "run", run_id, "running", "completed", f"{pipeline} run")
         result = self.store.get_run(run_id) or {}
-        self.store.record_session_run(result)
+        if trigger == "session":
+            self.store.record_session_run(result)
         return result
 
     def session(self) -> dict[str, Any]:
@@ -101,7 +104,11 @@ class CareerPilotService:
         if self.session().get("state") != "running":
             raise DomainError("work session is not running", 409)
         base_key = idempotency_key or f"session-{uuid.uuid4()}"
-        runs = [self.run(pipeline, f"{base_key}:{pipeline}", "session") for pipeline in pipelines]
+        runs = []
+        for pipeline in pipelines:
+            if self.session().get("state") != "running":
+                raise DomainError("work session is not running", 409)
+            runs.append(self.run(pipeline, f"{base_key}:{pipeline}", "session"))
         return {"runs": runs, "session": self.session()}
 
     def reconcile_outbound(self, outbound_id: str) -> dict[str, Any]:

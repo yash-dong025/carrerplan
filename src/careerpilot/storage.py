@@ -81,8 +81,9 @@ CREATE TABLE IF NOT EXISTS work_session (
 
 
 class Store:
-    def __init__(self, path: Path | None = None):
+    def __init__(self, path: Path | None = None, reset_session: bool = True):
         self.path = path or database_path()
+        self.reset_session = reset_session
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.initialize()
 
@@ -105,9 +106,10 @@ class Store:
             connection.execute("INSERT OR IGNORE INTO work_session (id) VALUES (1)")
             # A process restart never resumes work automatically. Run history
             # remains durable, while active session state returns to Idle.
-            connection.execute(
-                "UPDATE work_session SET state='idle', started_at=NULL, paused_at=NULL, next_run_at=NULL, revision=revision+1 WHERE id=1"
-            )
+            if self.reset_session:
+                connection.execute(
+                    "UPDATE work_session SET state='idle', started_at=NULL, paused_at=NULL, next_run_at=NULL, revision=revision+1 WHERE id=1"
+                )
         try:
             self.path.parent.chmod(0o700)
             self.path.chmod(0o600)
