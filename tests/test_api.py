@@ -1,4 +1,5 @@
 from pathlib import Path
+import uuid
 
 from fastapi.testclient import TestClient
 
@@ -133,3 +134,67 @@ def test_resume_metadata_rejects_external_or_non_pdf_file(tmp_path: Path):
     invalid = client.post("/v1/profile/resumes", json={"storage_key": resume_path.name})
     assert invalid.status_code == 422
     assert invalid.json()["detail"]["error"] == "resume must be a PDF"
+
+
+def test_mac_work_session_is_restart_safe_and_runs_immediately(tmp_path: Path):
+    client = client_for(tmp_path)
+    initial = client.get("/v1/session").json()
+    assert initial["platform"] == "mac"
+    assert initial["state"] == "idle"
+    assert initial["live_sends_enabled"] is False
+
+    updated = client.put("/v1/session", json={"interval_minutes": 15}).json()
+    assert updated["interval_minutes"] == 15
+    started = client.post("/v1/session/start").json()
+    assert started["state"] == "running"
+    assert started["next_run_at"]
+
+    result = client.post("/v1/session/run", json={"pipelines": ["jobs"], "idempotency_key": "session-now"})
+    assert result.status_code == 200
+    run = result.json()["runs"][0]
+    assert run["state"] == "completed"
+    assert result.json()["session"]["last_run_id"] == run["id"]
+
+    paused = client.post("/v1/session/pause").json()
+    assert paused["state"] == "paused"
+    assert paused["next_run_at"] is None
+
+    # New Store models process restart: session returns Idle, run history remains.
+    service.store = Store(tmp_path / "test.db")
+    restarted = client.get("/v1/session").json()
+    assert restarted["state"] == "idle"
+    assert restarted["interval_minutes"] == 15
+    assert restarted["last_run_id"] == run["id"]
+    assert client.get(f"/v1/runs/{run['id']}").json()["state"] == "completed"
+
+
+def test_pause_work_blocks_new_outbound(tmp_path: Path):
+    client = client_for(tmp_path)
+    client.post("/v1/runs/jobs", json={"idempotency_key": "pause-work-job"})
+    draft = client.get("/v1/drafts").json()[0]
+    client.post(f"/v1/drafts/{draft['id']}/approve")
+    client.post("/v1/session/start")
+    client.post("/v1/session/pause")
+    blocked = client.post(f"/v1/drafts/{draft['id']}/enqueue", json={"idempotency_key": "pause-work-send"})
+    assert blocked.status_code == 409
+    assert blocked.json()["detail"]["error"] == "sending is paused"
+
+
+def test_interrupted_outbound_is_reconciled_before_retry(tmp_path: Path):
+    client = client_for(tmp_path)
+    assert client.post("/v1/runs/jobs", json={"idempotency_key": "jobs-reconcile"}).status_code == 200
+    draft = client.get("/v1/drafts").json()[0]
+    assert client.post(f"/v1/drafts/{draft['id']}/approve").status_code == 200
+    outbound_id = str(uuid.uuid4())
+    with service.store.connect() as connection:
+        connection.execute(
+            "INSERT INTO outbound (id, draft_id, idempotency_key, state, attempted_at, reason) VALUES (?, ?, ?, 'sending', ?, ?)",
+            (outbound_id, draft["id"], "interrupted-1", "2026-01-01T00:00:00+00:00", "provider timeout"),
+        )
+
+    retry = client.post(f"/v1/drafts/{draft['id']}/enqueue", json={"idempotency_key": "interrupted-1"})
+    assert retry.status_code == 409
+    assert retry.json()["detail"]["error"] == "outbound attempt requires reconciliation before retry"
+    with service.store.connect() as connection:
+        row = connection.execute("SELECT state FROM outbound WHERE id=?", (outbound_id,)).fetchone()
+    assert row["state"] == "unknown"

@@ -66,6 +66,17 @@ CREATE TABLE IF NOT EXISTS resume_version (
   mime TEXT NOT NULL, bytes INTEGER NOT NULL, uploaded_at TEXT NOT NULL,
   active INTEGER NOT NULL DEFAULT 0 CHECK (active IN (0, 1))
 );
+CREATE TABLE IF NOT EXISTS work_session (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  state TEXT NOT NULL DEFAULT 'idle' CHECK (state IN ('idle', 'running', 'paused')),
+  interval_minutes INTEGER NOT NULL DEFAULT 60 CHECK (interval_minutes BETWEEN 1 AND 1440),
+  started_at TEXT,
+  paused_at TEXT,
+  last_run_at TEXT,
+  last_run_id TEXT,
+  next_run_at TEXT,
+  revision INTEGER NOT NULL DEFAULT 1
+);
 """
 
 
@@ -91,11 +102,18 @@ class Store:
                 "INSERT OR IGNORE INTO owner_profile (id, updated_at) VALUES (1, ?)",
                 (utc_now(),),
             )
+            connection.execute("INSERT OR IGNORE INTO work_session (id) VALUES (1)")
+            # A process restart never resumes work automatically. Run history
+            # remains durable, while active session state returns to Idle.
+            connection.execute(
+                "UPDATE work_session SET state='idle', started_at=NULL, paused_at=NULL, next_run_at=NULL, revision=revision+1 WHERE id=1"
+            )
         try:
             self.path.parent.chmod(0o700)
             self.path.chmod(0o600)
         except OSError:
             pass
+        self.reconcile_interrupted_outbound()
 
     @staticmethod
     def row(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -113,6 +131,78 @@ class Store:
             with self.connect() as connection:
                 connection.execute(f"UPDATE settings SET {assignments}, revision=revision+1 WHERE id=1", tuple(updates.values()))
         return self.settings()
+
+    @staticmethod
+    def _session_from_row(row: sqlite3.Row | None) -> dict[str, Any]:
+        if not row:
+            return {
+                "id": 1,
+                "state": "idle",
+                "interval_minutes": 60,
+                "started_at": None,
+                "paused_at": None,
+                "last_run_at": None,
+                "last_run_id": None,
+                "next_run_at": None,
+                "revision": 0,
+            }
+        return dict(row)
+
+    def work_session(self) -> dict[str, Any]:
+        with self.connect() as connection:
+            return self._session_from_row(connection.execute("SELECT * FROM work_session WHERE id=1").fetchone())
+
+    def update_work_session(self, interval_minutes: int) -> dict[str, Any]:
+        if not 1 <= interval_minutes <= 1440:
+            raise ValueError("interval_minutes must be between 1 and 1440")
+        with self.connect() as connection:
+            session = self._session_from_row(connection.execute("SELECT * FROM work_session WHERE id=1").fetchone())
+            next_run_at = session["next_run_at"]
+            if session["state"] == "running":
+                next_run_at = self._next_run_at(utc_now(), interval_minutes)
+            connection.execute(
+                "UPDATE work_session SET interval_minutes=?, next_run_at=?, revision=revision+1 WHERE id=1",
+                (interval_minutes, next_run_at),
+            )
+        return self.work_session()
+
+    def start_work_session(self) -> dict[str, Any]:
+        now = utc_now()
+        with self.connect() as connection:
+            session = self._session_from_row(connection.execute("SELECT * FROM work_session WHERE id=1").fetchone())
+            connection.execute(
+                "UPDATE work_session SET state='running', started_at=COALESCE(started_at, ?), paused_at=NULL, next_run_at=?, revision=revision+1 WHERE id=1",
+                (now, self._next_run_at(now, session["interval_minutes"])),
+            )
+        return self.work_session()
+
+    def pause_work_session(self) -> dict[str, Any]:
+        with self.connect() as connection:
+            connection.execute(
+                "UPDATE work_session SET state='paused', paused_at=?, next_run_at=NULL, revision=revision+1 WHERE id=1",
+                (utc_now(),),
+            )
+        return self.work_session()
+
+    @staticmethod
+    def _next_run_at(last_run_at: str, interval_minutes: int) -> str:
+        parsed = datetime.fromisoformat(last_run_at)
+        return (parsed + timedelta(minutes=interval_minutes)).replace(microsecond=0).isoformat()
+
+    def record_session_run(self, run: dict[str, Any]) -> dict[str, Any]:
+        finished_at = run.get("finished_at") or utc_now()
+        with self.connect() as connection:
+            session = self._session_from_row(connection.execute("SELECT * FROM work_session WHERE id=1").fetchone())
+            next_run_at = (
+                self._next_run_at(finished_at, session["interval_minutes"])
+                if session["state"] == "running"
+                else None
+            )
+            connection.execute(
+                "UPDATE work_session SET last_run_at=?, last_run_id=?, next_run_at=?, revision=revision+1 WHERE id=1",
+                (finished_at, run.get("id"), next_run_at),
+            )
+        return self.work_session()
 
     @staticmethod
     def _profile_from_row(row: sqlite3.Row | None) -> dict[str, Any]:
@@ -249,6 +339,31 @@ class Store:
             (str(uuid.uuid4()), object_type, object_id, prior, new, reason, utc_now()),
         )
 
+    def reconcile_interrupted_outbound(self, outbound_id: str | None = None) -> list[dict[str, Any]]:
+        """Quarantine unfinished attempts; never retry without provider reconciliation."""
+        with self.connect() as connection:
+            query = "SELECT * FROM outbound WHERE state IN ('queued', 'sending')"
+            args: tuple[Any, ...] = ()
+            if outbound_id:
+                query += " AND id=?"
+                args = (outbound_id,)
+            rows = connection.execute(query, args).fetchall()
+            reason = "interrupted outbound attempt; provider reconciliation required"
+            for row in rows:
+                connection.execute(
+                    "UPDATE outbound SET state='unknown', reason=? WHERE id=?",
+                    (reason, row["id"]),
+                )
+                self.add_audit(connection, "outbound", row["id"], row["state"], "unknown", reason)
+            if rows:
+                ids = tuple(row["draft_id"] for row in rows)
+                placeholders = ",".join("?" for _ in ids)
+                connection.execute(
+                    f"UPDATE drafts SET state='blocked' WHERE id IN ({placeholders}) AND state='approved'",
+                    ids,
+                )
+            return [dict(row) | {"state": "unknown", "reason": reason} for row in rows]
+
     def seed_fixtures(self, fixture_path: Path | None = None) -> None:
         fixture_path = fixture_path or FIXTURE_DIR / "demo.json"
         data = json.loads(fixture_path.read_text())
@@ -312,6 +427,7 @@ class Store:
             def count(sql: str, args: tuple[Any, ...] = ()) -> int:
                 return int(connection.execute(sql, args).fetchone()[0])
             settings = self.row(connection.execute("SELECT * FROM settings WHERE id=1").fetchone()) or {}
+            session = self._session_from_row(connection.execute("SELECT * FROM work_session WHERE id=1").fetchone())
             accepted_filter = received_filter = ""
             accepted_args: tuple[Any, ...] = ()
             received_args: tuple[Any, ...] = ()
@@ -324,16 +440,31 @@ class Store:
                 accepted_filter = " AND accepted_at >= ? AND accepted_at < ?"
                 received_filter = " AND received_at >= ? AND received_at < ?"
                 accepted_args = received_args = (start_text, end_text)
+            last_run = connection.execute(
+                "SELECT id, pipeline, trigger, state, started_at, finished_at FROM runs "
+                "WHERE finished_at IS NOT NULL ORDER BY finished_at DESC LIMIT 1"
+            ).fetchone()
+            live_sends = count(
+                f"SELECT COUNT(*) FROM outbound WHERE state='accepted' AND provider_message_id NOT LIKE 'demo-%'{accepted_filter}",
+                accepted_args,
+            )
             return {
                 "mode": settings.get("mode", "demo"),
                 "paused": bool(settings.get("global_pause")),
                 "timezone": settings.get("timezone", "Asia/Kolkata"),
+                "session": session,
+                "last_run_at": (last_run["finished_at"] if last_run else None),
+                "next_run_at": session.get("next_run_at"),
+                "last_run": dict(last_run) if last_run else None,
                 "leads": count("SELECT COUNT(*) FROM leads WHERE status NOT IN ('excluded','expired')"),
                 "jobs_found": count("SELECT COUNT(*) FROM leads WHERE pipeline='jobs' AND status NOT IN ('excluded','expired')"),
                 "freelance_qualified": count("SELECT COUNT(*) FROM leads WHERE pipeline='freelance' AND status='qualified'"),
                 "drafts": count("SELECT COUNT(*) FROM drafts WHERE state='draft'"),
                 "approved": count("SELECT COUNT(*) FROM drafts WHERE state='approved'"),
                 "accepted_demo": count(f"SELECT COUNT(*) FROM outbound WHERE state='accepted'{accepted_filter}", accepted_args),
+                "live_sends": live_sends,
+                "draft_count": count("SELECT COUNT(*) FROM drafts WHERE state IN ('draft', 'approved')"),
+                "live_sends_enabled": False,
                 "human_replies": count(f"SELECT COUNT(*) FROM inbound_events WHERE classification IN ('human_reply','interested'){received_filter}", received_args),
                 "interviews": count(f"SELECT COUNT(*) FROM inbound_events WHERE classification='invitation'{received_filter}", received_args),
                 "needs_action": count("SELECT COUNT(*) FROM drafts WHERE state IN ('draft','blocked')") + count(f"SELECT COUNT(*) FROM inbound_events WHERE classification='invitation'{received_filter}", received_args),

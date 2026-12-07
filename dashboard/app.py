@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import urllib.error
 import urllib.request
 
@@ -35,6 +36,37 @@ if "error" in dashboard:
 mode = dashboard.get("mode", "demo").upper()
 st.caption(f"{mode} mode · {dashboard.get('timezone', 'Asia/Kolkata')} · {'PAUSED' if dashboard.get('paused') else 'RUNNING'}")
 
+session = dashboard.get("session", {})
+st.subheader("Mac Work Session")
+if platform.system() != "Darwin":
+    st.info("Work Session controls are available on the local Mac only.")
+else:
+    session_state = session.get("state", "idle")
+    st.caption(
+        f"State: {session_state.title()} · interval {session.get('interval_minutes', 60)} min · "
+        f"last run {dashboard.get('last_run_at') or 'never'} · next run {dashboard.get('next_run_at') or 'not scheduled'}"
+    )
+    interval = st.number_input("Run interval (minutes)", min_value=1, max_value=1440, value=int(session.get("interval_minutes", 60)), step=1)
+    session_columns = st.columns(7)
+    if session_columns[0].button("Save interval"):
+        api("/v1/session", "PUT", {"interval_minutes": int(interval)})
+        st.rerun()
+    if session_columns[1].button("Start Work"):
+        api("/v1/session/start", "POST", {})
+        st.rerun()
+    if session_columns[2].button("Pause Work"):
+        api("/v1/session/pause", "POST", {})
+        st.rerun()
+    if session_columns[3].button("Run all now"):
+        result = api("/v1/session/run", "POST", {})
+        st.write(result)
+        st.rerun()
+    for column, pipeline in zip(session_columns[4:], ("jobs", "freelance", "inbox")):
+        if column.button(f"Run {pipeline}"):
+            result = api(f"/v1/session/run/{pipeline}", "POST", {})
+            st.write(result)
+            st.rerun()
+
 if dashboard.get("paused"):
     st.warning("All sending paused. Existing approvals remain pending.")
 if st.button("Run dry-run"):
@@ -52,6 +84,8 @@ cards = [
     ("Human replies", dashboard.get("human_replies", 0)),
     ("Interviews", dashboard.get("interviews", 0)),
     ("Needs action", dashboard.get("needs_action", 0)),
+    ("Live sends", dashboard.get("live_sends", 0)),
+    ("Drafts", dashboard.get("draft_count", dashboard.get("drafts", 0))),
 ]
 columns = st.columns(len(cards))
 for column, (label, value) in zip(columns, cards):

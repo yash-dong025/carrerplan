@@ -71,7 +71,48 @@ class CareerPilotService:
                 (fetched, eligible, deduped, finished, run_id),
             )
             self.store.add_audit(connection, "run", run_id, "running", "completed", f"{pipeline} run")
-        return self.store.get_run(run_id) or {}
+        result = self.store.get_run(run_id) or {}
+        self.store.record_session_run(result)
+        return result
+
+    def session(self) -> dict[str, Any]:
+        return self.store.work_session()
+
+    def update_session(self, interval_minutes: int) -> dict[str, Any]:
+        try:
+            return self.store.update_work_session(interval_minutes)
+        except ValueError as error:
+            raise DomainError(str(error), 422) from error
+
+    def start_session(self) -> dict[str, Any]:
+        return self.store.start_work_session()
+
+    def pause_session(self) -> dict[str, Any]:
+        return self.store.pause_work_session()
+
+    def run_session(self, pipelines: list[str], idempotency_key: str | None = None) -> dict[str, Any]:
+        if not pipelines:
+            raise DomainError("at least one pipeline is required", 422)
+        if len(set(pipelines)) != len(pipelines):
+            raise DomainError("pipelines must be unique", 422)
+        invalid = [pipeline for pipeline in pipelines if pipeline not in {"jobs", "freelance", "inbox"}]
+        if invalid:
+            raise DomainError("pipeline must be jobs, freelance, or inbox", 422)
+        if self.session().get("state") != "running":
+            raise DomainError("work session is not running", 409)
+        base_key = idempotency_key or f"session-{uuid.uuid4()}"
+        runs = [self.run(pipeline, f"{base_key}:{pipeline}", "session") for pipeline in pipelines]
+        return {"runs": runs, "session": self.session()}
+
+    def reconcile_outbound(self, outbound_id: str) -> dict[str, Any]:
+        rows = self.store.reconcile_interrupted_outbound(outbound_id)
+        if not rows:
+            with self.store.connect() as connection:
+                row = connection.execute("SELECT * FROM outbound WHERE id=?", (outbound_id,)).fetchone()
+            if not row:
+                raise DomainError("outbound not found", 404)
+            return dict(row)
+        return rows[0]
 
     def profile(self) -> dict[str, Any]:
         return self.store.get_profile()
@@ -192,10 +233,13 @@ class CareerPilotService:
         with self.store.connect() as connection:
             prior = connection.execute("SELECT * FROM outbound WHERE idempotency_key=?", (key,)).fetchone()
         if prior:
+            if prior["state"] in {"queued", "sending", "unknown"}:
+                self.store.reconcile_interrupted_outbound(prior["id"])
+                raise DomainError("outbound attempt requires reconciliation before retry", 409)
             return dict(prior) | {"idempotent_replay": True}
         settings = self.store.settings()
         pipeline_pause = settings.get(f"{draft['pipeline']}_pause")
-        if settings.get("global_pause") or pipeline_pause:
+        if settings.get("global_pause") or pipeline_pause or self.session().get("state") == "paused":
             raise DomainError("sending is paused", 409)
         if draft["state"] != "approved" or not draft.get("approval_hash"):
             raise DomainError("draft requires owner approval", 409)
@@ -204,6 +248,13 @@ class CareerPilotService:
             raise DomainError("approval is stale; draft changed", 409)
         if draft["recipient"] == "manual-review-required":
             raise DomainError("verified recipient required", 422)
+        with self.store.connect() as connection:
+            prior_draft = connection.execute("SELECT * FROM outbound WHERE draft_id=?", (draft_id,)).fetchone()
+        if prior_draft:
+            if prior_draft["state"] in {"queued", "sending", "unknown"}:
+                self.store.reconcile_interrupted_outbound(prior_draft["id"])
+                raise DomainError("outbound attempt requires reconciliation before retry", 409)
+            return dict(prior_draft) | {"idempotent_replay": True}
         is_demo = settings.get("mode", "demo") == "demo"
         outbound_id = str(uuid.uuid4())
         provider_id = f"demo-{hashlib.sha256(outbound_id.encode()).hexdigest()[:16]}" if is_demo else None

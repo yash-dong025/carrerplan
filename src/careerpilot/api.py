@@ -13,7 +13,18 @@ from .service import CareerPilotService, DomainError
 
 class RunRequest(BaseModel):
     idempotency_key: str = Field(min_length=1, max_length=160)
-    trigger: Literal["manual", "schedule"] = "manual"
+    trigger: Literal["manual", "schedule", "session"] = "manual"
+
+
+class SessionUpdate(BaseModel):
+    interval_minutes: int = Field(ge=1, le=1440)
+
+
+class SessionRunRequest(BaseModel):
+    pipelines: list[Literal["jobs", "freelance", "inbox"]] = Field(
+        default_factory=lambda: ["jobs", "freelance", "inbox"], min_length=1, max_length=3
+    )
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=160)
 
 
 class SettingsUpdate(BaseModel):
@@ -107,6 +118,48 @@ def get_dashboard(day: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\
     return result
 
 
+@app.get("/v1/session", dependencies=V1_AUTH)
+def get_session() -> dict[str, Any]:
+    return {**service.session(), "platform": "mac", "live_sends_enabled": False}
+
+
+@app.put("/v1/session", dependencies=V1_AUTH)
+def put_session(request: SessionUpdate) -> dict[str, Any]:
+    return {**service.update_session(request.interval_minutes), "platform": "mac", "live_sends_enabled": False}
+
+
+@app.post("/v1/session/start", dependencies=V1_AUTH)
+def start_session() -> dict[str, Any]:
+    session = service.start_session()
+    immediate = service.run_session(["jobs", "freelance", "inbox"], f"session-start-{session['revision']}")
+    return {**session, **immediate, "platform": "mac", "live_sends_enabled": False}
+
+
+@app.post("/v1/session/pause", dependencies=V1_AUTH)
+def pause_session() -> dict[str, Any]:
+    return {**service.pause_session(), "platform": "mac", "live_sends_enabled": False}
+
+
+@app.post("/v1/session/run", dependencies=V1_AUTH)
+def run_session(request: SessionRunRequest) -> dict[str, Any]:
+    try:
+        result = service.run_session(request.pipelines, request.idempotency_key)
+        result["session"] = {**result["session"], "platform": "mac", "live_sends_enabled": False}
+        return result
+    except DomainError as error:
+        raise handle(error)
+
+
+@app.post("/v1/session/run/{pipeline}", dependencies=V1_AUTH)
+def run_session_pipeline(pipeline: Literal["jobs", "freelance", "inbox"], request: SessionRunRequest | None = None) -> dict[str, Any]:
+    try:
+        result = service.run_session([pipeline], request.idempotency_key if request else None)
+        result["session"] = {**result["session"], "platform": "mac", "live_sends_enabled": False}
+        return result
+    except DomainError as error:
+        raise handle(error)
+
+
 @app.get("/v1/leads", dependencies=V1_AUTH)
 def get_leads(pipeline: Literal["jobs", "freelance"] | None = None) -> list[dict[str, Any]]:
     return service.store.list_leads(pipeline)
@@ -137,6 +190,14 @@ def approve_draft(draft_id: str) -> dict[str, Any]:
 def enqueue_draft(draft_id: str, request: EnqueueRequest | None = None) -> dict[str, Any]:
     try:
         return service.enqueue(draft_id, request.idempotency_key if request else None)
+    except DomainError as error:
+        raise handle(error)
+
+
+@app.post("/v1/outbound/{outbound_id}/reconcile", dependencies=V1_AUTH)
+def reconcile_outbound(outbound_id: str) -> dict[str, Any]:
+    try:
+        return service.reconcile_outbound(outbound_id)
     except DomainError as error:
         raise handle(error)
 

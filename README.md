@@ -14,6 +14,12 @@ streamlit run dashboard/app.py
 
 Run tests with `python -m pytest -q`. Set `CAREERPILOT_MODE=live` only after a real adapter and owner review are added; current live enqueue remains blocked.
 
+## v1 Mac Work Session
+
+Run API and dashboard on Mac localhost. In dashboard, set interval, select **Start**, and Work Session immediately checks jobs, freelance leads, and inbox. It repeats only while Mac and worker process stay awake. **Pause** blocks new session runs and outbound sends. Restart returns session to Idle while SQLite preserves prior runs. `python -m careerpilot.session_worker` runs interval ticks; use `--once` for a single due check. Uncertain outbound records become `unknown` and require provider reconciliation before retry.
+
+Native Mac and Android apps, private phone access, offline cache, Gmail live transport, and always-on hosting are future phases. See [FUTURE_ROADMAP.md](FUTURE_ROADMAP.md) and [API.md](API.md). Existing Docker/VPS files are optional future artifacts; v1 does not activate them.
+
 Import `n8n/jobs.json`, `n8n/freelance.json`, and `n8n/inbox.json` into n8n. Workflows are inactive, use loopback API calls, and contain no credentials. Update schedule nodes if owner changes local slots; API run idempotency keys prevent duplicate slots.
 
 ## Always-on Linux VPS (private dry-run)
