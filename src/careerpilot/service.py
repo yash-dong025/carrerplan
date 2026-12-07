@@ -24,11 +24,14 @@ class CareerPilotService:
     def run(self, pipeline: str, run_key: str, trigger: str = "manual") -> dict[str, Any]:
         if pipeline not in {"jobs", "freelance", "inbox"}:
             raise DomainError("pipeline must be jobs, freelance, or inbox", 422)
-        if self.session().get("state") == "paused":
-            raise DomainError("work session is paused", 409)
         existing = self.store.get_run_by_key(run_key)
         if existing:
             return {**existing, "idempotent_replay": True}
+        settings = self.store.settings()
+        if settings.get("global_pause") or settings.get(f"{pipeline}_pause"):
+            raise DomainError("work is paused", 409)
+        if self.session().get("state") == "paused":
+            raise DomainError("work session is paused", 409)
         run_id = str(uuid.uuid4())
         started = utc_now()
         with self.store.connect() as connection:

@@ -180,6 +180,19 @@ def test_pause_work_blocks_new_outbound(tmp_path: Path):
     assert blocked.json()["detail"]["error"] == "sending is paused"
 
 
+def test_global_pause_blocks_new_runs_but_replays_existing_run(tmp_path: Path):
+    client = client_for(tmp_path)
+    first = client.post("/v1/runs/jobs", json={"idempotency_key": "global-pause-run"})
+    assert first.status_code == 200
+    client.post("/v1/control/pause")
+    replay = client.post("/v1/runs/jobs", json={"idempotency_key": "global-pause-run"})
+    assert replay.status_code == 200
+    assert replay.json()["idempotent_replay"] is True
+    blocked = client.post("/v1/runs/freelance", json={"idempotency_key": "global-pause-new"})
+    assert blocked.status_code == 409
+    assert blocked.json()["detail"]["error"] == "work is paused"
+
+
 def test_interrupted_outbound_is_reconciled_before_retry(tmp_path: Path):
     client = client_for(tmp_path)
     assert client.post("/v1/runs/jobs", json={"idempotency_key": "jobs-reconcile"}).status_code == 200
