@@ -17,3 +17,5 @@ attachments/
 *.pem
 *.key
 token.json
+client_secret*.json
+private_data/gmail/
