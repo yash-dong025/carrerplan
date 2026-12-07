@@ -29,5 +29,6 @@ Base URL: `http://127.0.0.1:8000`. All `/v1/*` routes require `Authorization: Be
 - `GET/PUT /v1/profile`.
 - `GET /v1/profile/resumes`, `POST /v1/profile/resumes`, `POST /v1/profile/resumes/{id}/activate`.
 - `GET /v1/capabilities`.
+- `GET /v1/connectors/gmail` returns local OAuth readiness, a sanitized reason, and `live_send_enabled: false`.
 
 Writes are typed, bounded, authenticated, and idempotent where side effects can retry. API errors use JSON `{ "detail": { "error": "..." } }`.

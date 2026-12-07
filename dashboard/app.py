@@ -28,6 +28,14 @@ def api(path: str, method: str = "GET", payload: dict | None = None):
 
 st.set_page_config(page_title="CareerPilot", page_icon="🧭", layout="wide")
 st.title("CareerPilot")
+with st.expander("Gmail connection"):
+    gmail = api("/v1/connectors/gmail")
+    if "error" in gmail:
+        st.warning(gmail["error"])
+    else:
+        st.write(f"Gmail: {gmail['state']}")
+        st.caption(gmail.get("reason", ""))
+        st.caption("Live sending disabled during setup.")
 dashboard = api("/v1/dashboard")
 if "error" in dashboard:
     st.error(dashboard["error"])

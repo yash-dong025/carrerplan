@@ -63,6 +63,12 @@ class ResumeMetadataRequest(BaseModel):
     storage_key: str = Field(min_length=1, max_length=128)
 
 
+class GmailConnectionStatus(BaseModel):
+    state: str
+    live_send_enabled: bool = False
+    reason: str = ""
+
+
 service = CareerPilotService()
 app = FastAPI(title="CareerPilot Local API", version="0.1.0")
 bearer = HTTPBearer(auto_error=False)
@@ -276,3 +282,12 @@ def activate_resume(resume_id: str) -> dict[str, Any]:
 @app.get("/v1/capabilities", dependencies=V1_AUTH)
 def get_capabilities() -> dict[str, Any]:
     return service.capabilities()
+
+
+@app.get("/v1/connectors/gmail", dependencies=V1_AUTH, response_model=GmailConnectionStatus)
+def gmail_connection_status() -> dict[str, Any]:
+    # Status reads local metadata only. Page rendering never contacts Gmail.
+    from .gmail import GmailAdapter
+
+    status = GmailAdapter().status()
+    return {"state": status["state"], "reason": status.get("reason", ""), "live_send_enabled": False}
