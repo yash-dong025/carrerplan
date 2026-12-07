@@ -13,7 +13,11 @@ API_URL = os.getenv("CAREERPILOT_API", "http://127.0.0.1:8000")
 
 def api(path: str, method: str = "GET", payload: dict | None = None):
     body = json.dumps(payload).encode() if payload is not None else None
-    request = urllib.request.Request(API_URL + path, data=body, method=method, headers={"Content-Type": "application/json"})
+    token = os.getenv("CAREERPILOT_API_TOKEN", "")
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(API_URL + path, data=body, method=method, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=5) as response:
             return json.loads(response.read())

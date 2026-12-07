@@ -54,6 +54,18 @@ CREATE TABLE IF NOT EXISTS audit_events (
   id TEXT PRIMARY KEY, object_type TEXT NOT NULL, object_id TEXT NOT NULL,
   prior_state TEXT, new_state TEXT NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS owner_profile (
+  id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL DEFAULT 1,
+  display_name TEXT, location TEXT, roles TEXT NOT NULL DEFAULT '[]',
+  graduation_year INTEGER, preferred_geography TEXT NOT NULL DEFAULT '[]',
+  freelance_services TEXT NOT NULL DEFAULT '[]', skills TEXT NOT NULL DEFAULT '[]',
+  work_samples TEXT NOT NULL DEFAULT '[]', updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS resume_version (
+  id TEXT PRIMARY KEY, private_path TEXT NOT NULL, sha256 TEXT NOT NULL UNIQUE,
+  mime TEXT NOT NULL, bytes INTEGER NOT NULL, uploaded_at TEXT NOT NULL,
+  active INTEGER NOT NULL DEFAULT 0 CHECK (active IN (0, 1))
+);
 """
 
 
@@ -75,6 +87,10 @@ class Store:
         with self.connect() as connection:
             connection.executescript(SCHEMA)
             connection.execute("INSERT OR IGNORE INTO settings (id) VALUES (1)")
+            connection.execute(
+                "INSERT OR IGNORE INTO owner_profile (id, updated_at) VALUES (1, ?)",
+                (utc_now(),),
+            )
         try:
             self.path.parent.chmod(0o700)
             self.path.chmod(0o600)
@@ -97,6 +113,135 @@ class Store:
             with self.connect() as connection:
                 connection.execute(f"UPDATE settings SET {assignments}, revision=revision+1 WHERE id=1", tuple(updates.values()))
         return self.settings()
+
+    @staticmethod
+    def _profile_from_row(row: sqlite3.Row | None) -> dict[str, Any]:
+        if not row:
+            return {
+                "id": 1,
+                "revision": 0,
+                "display_name": None,
+                "location": None,
+                "roles": [],
+                "graduation_year": None,
+                "preferred_geography": [],
+                "freelance_services": [],
+                "skills": [],
+                "work_samples": [],
+                "updated_at": None,
+            }
+        result = dict(row)
+        for key in ("roles", "preferred_geography", "freelance_services", "skills", "work_samples"):
+            try:
+                result[key] = json.loads(result[key])
+            except (TypeError, json.JSONDecodeError):
+                result[key] = []
+        return result
+
+    def get_profile(self) -> dict[str, Any]:
+        with self.connect() as connection:
+            row = connection.execute("SELECT * FROM owner_profile WHERE id=1").fetchone()
+        return self._profile_from_row(row)
+
+    def update_profile(self, values: dict[str, Any]) -> dict[str, Any]:
+        allowed = {
+            "display_name",
+            "location",
+            "roles",
+            "graduation_year",
+            "preferred_geography",
+            "freelance_services",
+            "skills",
+            "work_samples",
+        }
+        updates: dict[str, Any] = {}
+        for key, value in values.items():
+            if key not in allowed:
+                continue
+            updates[key] = json.dumps(value) if isinstance(value, list) else value
+        if updates:
+            updates["updated_at"] = utc_now()
+            assignments = ", ".join(f"{key}=?" for key in updates)
+            with self.connect() as connection:
+                connection.execute(
+                    f"UPDATE owner_profile SET {assignments}, revision=revision+1 WHERE id=1",
+                    tuple(updates.values()),
+                )
+        return self.get_profile()
+
+    def list_resumes(self) -> list[dict[str, Any]]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                "SELECT id, private_path, sha256, mime, bytes, uploaded_at, active "
+                "FROM resume_version ORDER BY uploaded_at DESC"
+            ).fetchall()
+        return [self._resume_from_row(row) for row in rows]
+
+    @staticmethod
+    def _resume_from_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if not row:
+            return None
+        result = dict(row)
+        result["active"] = bool(result["active"])
+        return result
+
+    def get_resume(self, resume_id: str) -> dict[str, Any] | None:
+        with self.connect() as connection:
+            return self._resume_from_row(
+                connection.execute(
+                    "SELECT id, private_path, sha256, mime, bytes, uploaded_at, active "
+                    "FROM resume_version WHERE id=?",
+                    (resume_id,),
+                ).fetchone()
+            )
+
+    def get_resume_by_sha256(self, sha256: str) -> dict[str, Any] | None:
+        with self.connect() as connection:
+            return self._resume_from_row(
+                connection.execute(
+                    "SELECT id, private_path, sha256, mime, bytes, uploaded_at, active "
+                    "FROM resume_version WHERE sha256=?",
+                    (sha256,),
+                ).fetchone()
+            )
+
+    def add_resume(self, metadata: dict[str, Any]) -> dict[str, Any]:
+        with self.connect() as connection:
+            existing = connection.execute(
+                "SELECT id, private_path, sha256, mime, bytes, uploaded_at, active "
+                "FROM resume_version WHERE sha256=?",
+                (metadata["sha256"],),
+            ).fetchone()
+            if existing:
+                return self._resume_from_row(existing) | {"idempotent_replay": True}  # type: ignore[operator]
+            try:
+                connection.execute(
+                    "INSERT INTO resume_version "
+                    "(id, private_path, sha256, mime, bytes, uploaded_at, active) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 0)",
+                    tuple(metadata[key] for key in ("id", "private_path", "sha256", "mime", "bytes", "uploaded_at")),
+                )
+            except sqlite3.IntegrityError:
+                duplicate = connection.execute(
+                    "SELECT id, private_path, sha256, mime, bytes, uploaded_at, active "
+                    "FROM resume_version WHERE sha256=?",
+                    (metadata["sha256"],),
+                ).fetchone()
+                if duplicate:
+                    return self._resume_from_row(duplicate) | {"idempotent_replay": True}  # type: ignore[operator]
+                raise
+        return self.get_resume(metadata["id"]) or {}
+
+    def activate_resume(self, resume_id: str) -> dict[str, Any] | None:
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            target = connection.execute("SELECT id FROM resume_version WHERE id=?", (resume_id,)).fetchone()
+            if not target:
+                return None
+            connection.execute("UPDATE resume_version SET active=0 WHERE active=1")
+            connection.execute("UPDATE resume_version SET active=1 WHERE id=?", (resume_id,))
+            connection.execute("UPDATE owner_profile SET revision=revision+1, updated_at=? WHERE id=1", (utc_now(),))
+        return self.get_resume(resume_id)
 
     def add_audit(self, connection: sqlite3.Connection, object_type: str, object_id: str, prior: str | None, new: str, reason: str) -> None:
         connection.execute(

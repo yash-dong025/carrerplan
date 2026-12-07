@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import hashlib
-import sqlite3
-import sqlite3
+import shutil
 import uuid
+from pathlib import Path
 from typing import Any
 
 from .domain import DraftContract, draft_for_lead, utc_now
@@ -72,6 +72,102 @@ class CareerPilotService:
             )
             self.store.add_audit(connection, "run", run_id, "running", "completed", f"{pipeline} run")
         return self.store.get_run(run_id) or {}
+
+    def profile(self) -> dict[str, Any]:
+        return self.store.get_profile()
+
+    def update_profile(self, values: dict[str, Any]) -> dict[str, Any]:
+        return self.store.update_profile(values)
+
+    def add_resume(self, private_path: str) -> dict[str, Any]:
+        root = (self.store.path.parent / "resumes").resolve()
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            root.chmod(0o700)
+        except OSError:
+            pass
+        storage_key = private_path
+        candidate = Path(storage_key)
+        if candidate.is_absolute() or candidate.name != storage_key or candidate.name in {".", ".."}:
+            raise DomainError("resume storage key must be a private filename", 422)
+        candidate = root / storage_key
+        try:
+            resolved = candidate.resolve()
+            resolved.relative_to(root)
+        except (OSError, ValueError) as error:
+            raise DomainError("resume path must stay inside private resume storage", 422) from error
+        if not resolved.is_file():
+            raise DomainError("resume file not found", 422)
+        with resolved.open("rb") as stream:
+            pdf_header = stream.read(5)
+        if resolved.suffix.lower() != ".pdf" or pdf_header != b"%PDF-":
+            raise DomainError("resume must be a PDF", 422)
+        size = resolved.stat().st_size
+        if size > 10 * 1024 * 1024:
+            raise DomainError("resume exceeds 10 MiB limit", 422)
+        digest = hashlib.sha256()
+        with resolved.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        sha256 = digest.hexdigest()
+        existing = self.store.get_resume_by_sha256(sha256)
+        if existing:
+            existing["idempotent_replay"] = True
+            return existing
+        stored_path = root / f"{uuid.uuid4()}.pdf"
+        try:
+            shutil.copyfile(resolved, stored_path)
+        except OSError as error:
+            raise DomainError("resume could not be stored", 503) from error
+        try:
+            stored_path.chmod(0o600)
+        except OSError:
+            pass
+        relative_path = str(stored_path.relative_to(self.store.path.parent))
+        resume_id = str(uuid.uuid4())
+        result = self.store.add_resume(
+            {
+                "id": resume_id,
+                "private_path": relative_path,
+                "sha256": sha256,
+                "mime": "application/pdf",
+                "bytes": size,
+                "uploaded_at": utc_now(),
+            }
+        )
+        if result.get("id") != resume_id and result.get("idempotent_replay"):
+            try:
+                stored_path.unlink()
+            except OSError:
+                pass
+        return result
+
+    def resumes(self) -> list[dict[str, Any]]:
+        return self.store.list_resumes()
+
+    def activate_resume(self, resume_id: str) -> dict[str, Any]:
+        result = self.store.activate_resume(resume_id)
+        if not result:
+            raise DomainError("resume not found", 404)
+        return result
+
+    def capabilities(self) -> dict[str, Any]:
+        mode = self.store.settings().get("mode", "demo")
+        inbox = {
+            "status": "demo" if mode == "demo" else "disconnected",
+            "state": "demo" if mode == "demo" else "disconnected",
+            "read": mode == "demo",
+            "write": False,
+            "reason": "offline fixture; mailbox connector not configured" if mode == "demo" else "mailbox connector not configured",
+        }
+        portfolio = {
+            "status": "read_only",
+            "state": "read_only",
+            "read": True,
+            "write": False,
+            "reason": "local approved portfolio metadata only; GitHub write connector disabled",
+        }
+        return {"mode": mode, "inbox": inbox, "portfolio": portfolio}
 
     def approve(self, draft_id: str) -> dict[str, Any]:
         draft = self.store.get_draft(draft_id)

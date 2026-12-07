@@ -5,7 +5,7 @@
   "nodes": [
     {"parameters": {"rule": {"cronExpression": "0 15 * * *"}}, "name": "Schedule 15:00 IST", "type": "n8n-nodes-base.scheduleTrigger", "typeVersion": 1.2, "position": [0, 0]},
     {"parameters": {}, "name": "Manual trigger", "type": "n8n-nodes-base.manualTrigger", "typeVersion": 1, "position": [0, 160]},
-    {"parameters": {"method": "POST", "url": "http://127.0.0.1:8000/v1/runs/freelance", "sendBody": true, "specifyBody": "json", "jsonBody": "={\"idempotency_key\": \"n8n-freelance-{{$now.toISODate()}}\", \"trigger\": \"schedule\"}"}, "name": "Run freelance dry-run", "type": "n8n-nodes-base.httpRequest", "typeVersion": 4.2, "position": [280, 80]}
+    {"parameters": {"method": "POST", "url": "http://api:8000/v1/runs/freelance", "sendHeaders": true, "headerParameters": {"parameters": [{"name": "X-CareerPilot-Api-Token", "value": "={{$env.CAREERPILOT_API_TOKEN}}"}]}, "sendBody": true, "specifyBody": "json", "jsonBody": "={\"idempotency_key\": \"n8n-freelance-{{$now.toISODate()}}\", \"trigger\": \"schedule\"}", "options": {"timeout": 30000}}, "name": "Run freelance dry-run", "type": "n8n-nodes-base.httpRequest", "typeVersion": 4.2, "position": [280, 80], "onError": "stopWorkflow", "retryOnFail": true, "maxTries": 2, "waitBetweenTries": 5000}
   ],
   "connections": {"Schedule 15:00 IST": {"main": [[{"node": "Run freelance dry-run", "type": "main", "index": 0}]]}, "Manual trigger": {"main": [[{"node": "Run freelance dry-run", "type": "main", "index": 0}]]}}
 }

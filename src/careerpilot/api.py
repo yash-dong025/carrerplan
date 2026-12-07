@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import secrets
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
+from .config import DEFAULT_DEMO_API_TOKEN, api_token
 from .service import CareerPilotService, DomainError
 
 
@@ -33,8 +36,44 @@ class EnqueueRequest(BaseModel):
     idempotency_key: str | None = Field(default=None, max_length=160)
 
 
+class ProfileUpdate(BaseModel):
+    display_name: str | None = Field(default=None, min_length=1, max_length=160)
+    location: str | None = Field(default=None, min_length=1, max_length=160)
+    roles: list[str] | None = Field(default=None, max_length=20)
+    graduation_year: int | None = Field(default=None, ge=1900, le=2100)
+    preferred_geography: list[str] | None = Field(default=None, max_length=20)
+    freelance_services: list[str] | None = Field(default=None, max_length=30)
+    skills: list[str] | None = Field(default=None, max_length=60)
+    work_samples: list[str] | None = Field(default=None, max_length=30)
+
+
+class ResumeMetadataRequest(BaseModel):
+    storage_key: str = Field(min_length=1, max_length=128)
+
+
 service = CareerPilotService()
 app = FastAPI(title="CareerPilot Local API", version="0.1.0")
+bearer = HTTPBearer(auto_error=False)
+
+
+def require_api_token(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+    x_api_token: str | None = Header(default=None, alias="X-API-Token"),
+    x_careerpilot_api_token: str | None = Header(default=None, alias="X-CareerPilot-Api-Token"),
+) -> None:
+    provided = credentials.credentials if credentials and credentials.scheme.lower() == "bearer" else (x_api_token or x_careerpilot_api_token)
+    expected = api_token()
+    if expected == DEFAULT_DEMO_API_TOKEN and service.store.settings().get("mode", "demo") != "demo":
+        expected = ""
+    if not expected or not provided or not secrets.compare_digest(provided, expected):
+        raise HTTPException(
+            status_code=401,
+            detail={"error": "invalid api token"},
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+V1_AUTH = [Depends(require_api_token)]
 
 
 def handle(error: DomainError) -> HTTPException:
@@ -46,7 +85,7 @@ def health() -> dict[str, str]:
     return {"status": "ok", "mode": service.store.settings().get("mode", "demo")}
 
 
-@app.post("/v1/runs/{pipeline}")
+@app.post("/v1/runs/{pipeline}", dependencies=V1_AUTH)
 def create_run(pipeline: str, request: RunRequest) -> dict[str, Any]:
     try:
         return service.run(pipeline, request.idempotency_key, request.trigger)
@@ -54,7 +93,7 @@ def create_run(pipeline: str, request: RunRequest) -> dict[str, Any]:
         raise handle(error)
 
 
-@app.get("/v1/runs/{run_id}")
+@app.get("/v1/runs/{run_id}", dependencies=V1_AUTH)
 def get_run(run_id: str) -> dict[str, Any]:
     result = service.store.get_run(run_id)
     if not result:
@@ -62,18 +101,18 @@ def get_run(run_id: str) -> dict[str, Any]:
     return result
 
 
-@app.get("/v1/dashboard")
+@app.get("/v1/dashboard", dependencies=V1_AUTH)
 def get_dashboard(day: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")) -> dict[str, Any]:
     result = service.store.dashboard(day)
     return result
 
 
-@app.get("/v1/leads")
+@app.get("/v1/leads", dependencies=V1_AUTH)
 def get_leads(pipeline: Literal["jobs", "freelance"] | None = None) -> list[dict[str, Any]]:
     return service.store.list_leads(pipeline)
 
 
-@app.get("/v1/leads/{lead_id}")
+@app.get("/v1/leads/{lead_id}", dependencies=V1_AUTH)
 def get_lead(lead_id: str) -> dict[str, Any]:
     result = service.store.get_lead(lead_id)
     if not result:
@@ -81,12 +120,12 @@ def get_lead(lead_id: str) -> dict[str, Any]:
     return result
 
 
-@app.get("/v1/drafts")
+@app.get("/v1/drafts", dependencies=V1_AUTH)
 def get_drafts(state: str | None = None) -> list[dict[str, Any]]:
     return service.store.list_drafts(state)
 
 
-@app.post("/v1/drafts/{draft_id}/approve")
+@app.post("/v1/drafts/{draft_id}/approve", dependencies=V1_AUTH)
 def approve_draft(draft_id: str) -> dict[str, Any]:
     try:
         return service.approve(draft_id)
@@ -94,7 +133,7 @@ def approve_draft(draft_id: str) -> dict[str, Any]:
         raise handle(error)
 
 
-@app.post("/v1/drafts/{draft_id}/enqueue")
+@app.post("/v1/drafts/{draft_id}/enqueue", dependencies=V1_AUTH)
 def enqueue_draft(draft_id: str, request: EnqueueRequest | None = None) -> dict[str, Any]:
     try:
         return service.enqueue(draft_id, request.idempotency_key if request else None)
@@ -102,29 +141,65 @@ def enqueue_draft(draft_id: str, request: EnqueueRequest | None = None) -> dict[
         raise handle(error)
 
 
-@app.get("/v1/settings")
+@app.get("/v1/settings", dependencies=V1_AUTH)
 def get_settings() -> dict[str, Any]:
     return service.store.settings()
 
 
-@app.put("/v1/settings")
+@app.put("/v1/settings", dependencies=V1_AUTH)
 def put_settings(request: SettingsUpdate) -> dict[str, Any]:
     return service.store.update_settings(request.model_dump(exclude_none=True))
 
 
-@app.post("/v1/control/pause")
+@app.post("/v1/control/pause", dependencies=V1_AUTH)
 def pause_all() -> dict[str, Any]:
     return service.store.update_settings({"global_pause": True})
 
 
-@app.post("/v1/commands/preview")
+@app.post("/v1/commands/preview", dependencies=V1_AUTH)
 def preview_command(request: CommandRequest) -> dict[str, Any]:
     return service.preview_command(request.text)
 
 
-@app.post("/v1/commands/confirm")
+@app.post("/v1/commands/confirm", dependencies=V1_AUTH)
 def confirm_command(request: CommandConfirm) -> dict[str, Any]:
     try:
         return service.confirm_command(request.preview)
     except DomainError as error:
         raise handle(error)
+
+
+@app.get("/v1/profile", dependencies=V1_AUTH)
+def get_profile() -> dict[str, Any]:
+    return service.profile()
+
+
+@app.put("/v1/profile", dependencies=V1_AUTH)
+def put_profile(request: ProfileUpdate) -> dict[str, Any]:
+    return service.update_profile(request.model_dump(exclude_none=True))
+
+
+@app.get("/v1/profile/resumes", dependencies=V1_AUTH)
+def get_resumes() -> list[dict[str, Any]]:
+    return service.resumes()
+
+
+@app.post("/v1/profile/resumes", dependencies=V1_AUTH)
+def add_resume(request: ResumeMetadataRequest) -> dict[str, Any]:
+    try:
+        return service.add_resume(request.storage_key)
+    except DomainError as error:
+        raise handle(error)
+
+
+@app.post("/v1/profile/resumes/{resume_id}/activate", dependencies=V1_AUTH)
+def activate_resume(resume_id: str) -> dict[str, Any]:
+    try:
+        return service.activate_resume(resume_id)
+    except DomainError as error:
+        raise handle(error)
+
+
+@app.get("/v1/capabilities", dependencies=V1_AUTH)
+def get_capabilities() -> dict[str, Any]:
+    return service.capabilities()
