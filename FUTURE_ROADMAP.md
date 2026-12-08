@@ -2,7 +2,7 @@
 
 ## v1: build now
 
-- Streamlit dashboard on Mac localhost.
+- Custom HTML/CSS/JavaScript dashboard on Mac localhost, served by FastAPI. Streamlit is a retained legacy UI.
 - FastAPI `/v1` backend with SQLite source of truth.
 - Demo fixtures for jobs, internships, freelance leads, inbox, LinkedIn manual records, and GitHub metadata.
 - Mac-only Work Session: Start Work, Pause Work, immediate checks, configurable awake-session interval.

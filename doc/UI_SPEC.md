@@ -1,5 +1,7 @@
 # Dashboard UX
 
+Current UI decision (owner update): replace Streamlit with a custom responsive browser dashboard served by FastAPI on localhost. Current implementation covers local fixture runs, manual opportunities and drafts, read-only tracked Gmail metadata, public GitHub metadata import, and profile/resume/preferences. Broader Today/command/source-policy requirements below remain planned; they are not acceptance claims for this local release. Business rules and persistence remain behind the versioned API.
+
 Use a calm, single-user desktop-first dashboard with a responsive fallback. Sidebar: Today, Jobs, Freelance, Inbox, LinkedIn, GitHub, Settings. Always show timezone and a clear Demo / Live / Paused indicator. Navigation and buttons work, not decorative placeholders.
 
 ## Today

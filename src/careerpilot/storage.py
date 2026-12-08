@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .config import FIXTURE_DIR, database_path
 from .domain import utc_now
@@ -21,6 +21,20 @@ CREATE TABLE IF NOT EXISTS settings (
   global_pause INTEGER NOT NULL DEFAULT 0, jobs_pause INTEGER NOT NULL DEFAULT 0,
   freelance_pause INTEGER NOT NULL DEFAULT 0, timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
   revision INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS preferences (
+  id INTEGER PRIMARY KEY CHECK (id = 1), jobs_daily_cap INTEGER NOT NULL DEFAULT 15,
+  freelance_daily_cap INTEGER NOT NULL DEFAULT 15, auto_jobs_requested INTEGER NOT NULL DEFAULT 1,
+  auto_freelance_requested INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS posts (
+  id TEXT PRIMARY KEY, url TEXT NOT NULL UNIQUE, text TEXT NOT NULL, author TEXT NOT NULL,
+  source_kind TEXT NOT NULL DEFAULT 'manual', is_demo INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS portfolio (
+  id TEXT PRIMARY KEY, url TEXT NOT NULL UNIQUE, name TEXT NOT NULL, description TEXT NOT NULL,
+  approved_facts TEXT NOT NULL DEFAULT '[]', languages TEXT NOT NULL DEFAULT '[]',
+  source_kind TEXT NOT NULL DEFAULT 'manual', is_demo INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS runs (
   id TEXT PRIMARY KEY, pipeline TEXT NOT NULL, run_key TEXT NOT NULL UNIQUE,
@@ -99,6 +113,12 @@ class Store:
         with self.connect() as connection:
             connection.executescript(SCHEMA)
             connection.execute("INSERT OR IGNORE INTO settings (id) VALUES (1)")
+            connection.execute("INSERT OR IGNORE INTO preferences (id) VALUES (1)")
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(leads)")}
+            for name, definition in (("source_kind", "TEXT NOT NULL DEFAULT 'demo'"), ("contact_verified", "INTEGER NOT NULL DEFAULT 0")):
+                if name not in columns:
+                    connection.execute(f"ALTER TABLE leads ADD COLUMN {name} {definition}")
+            connection.execute("UPDATE leads SET contact_verified=1 WHERE source_kind='demo' AND contact_email IS NOT NULL")
             connection.execute(
                 "INSERT OR IGNORE INTO owner_profile (id, updated_at) VALUES (1, ?)",
                 (utc_now(),),
@@ -126,6 +146,11 @@ class Store:
             return self.row(connection.execute("SELECT * FROM settings WHERE id=1").fetchone()) or {}
 
     def update_settings(self, values: dict[str, Any]) -> dict[str, Any]:
+        if "timezone" in values:
+            try:
+                ZoneInfo(values["timezone"])
+            except (ZoneInfoNotFoundError, ValueError, TypeError):
+                raise ValueError("timezone must be a valid IANA timezone") from None
         allowed = {"mode", "global_pause", "jobs_pause", "freelance_pause", "timezone"}
         updates = {k: values[k] for k in values if k in allowed}
         if updates:
@@ -171,12 +196,15 @@ class Store:
     def start_work_session(self) -> dict[str, Any]:
         now = utc_now()
         with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             session = self._session_from_row(connection.execute("SELECT * FROM work_session WHERE id=1").fetchone())
+            if session["state"] == "running":
+                return session | {"idempotent_replay": True}
             connection.execute(
                 "UPDATE work_session SET state='running', started_at=COALESCE(started_at, ?), paused_at=NULL, next_run_at=?, revision=revision+1 WHERE id=1",
                 (now, self._next_run_at(now, session["interval_minutes"])),
             )
-        return self.work_session()
+            return self._session_from_row(connection.execute("SELECT * FROM work_session WHERE id=1").fetchone())
 
     def pause_work_session(self) -> dict[str, Any]:
         with self.connect() as connection:
@@ -385,6 +413,7 @@ class Store:
                         "exclusion_reason", "provider_id",
                     )),
                 )
+            connection.execute("UPDATE leads SET contact_verified=1 WHERE source_kind='demo' AND contact_email IS NOT NULL")
             for event in data.get("inbound_events", []):
                 connection.execute(
                     "INSERT INTO inbound_events (id, provider_message_id, thread_id, lead_id, classification, safe_preview, received_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -409,20 +438,22 @@ class Store:
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         with self.connect() as connection:
-            return self.row(connection.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone())
+            row = self.row(connection.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone())
+            return row | {"is_demo":True} if row else None
 
     def list_drafts(self, state: str | None = None) -> list[dict[str, Any]]:
         with self.connect() as connection:
-            query = "SELECT d.*, l.pipeline, l.employer, l.title FROM drafts d JOIN leads l ON l.id=d.lead_id"
+            query = "SELECT d.*, l.pipeline, l.employer, l.title, l.source_kind FROM drafts d JOIN leads l ON l.id=d.lead_id"
             args: tuple[Any, ...] = ()
             if state:
                 query += " WHERE d.state=?"
                 args = (state,)
-            return [dict(row) for row in connection.execute(query + " ORDER BY d.rowid DESC", args).fetchall()]
+            return [dict(row) | {"is_demo":row["source_kind"] == "demo"} for row in connection.execute(query + " ORDER BY d.rowid DESC", args).fetchall()]
 
     def get_draft(self, draft_id: str) -> dict[str, Any] | None:
         with self.connect() as connection:
-            return self.row(connection.execute("SELECT d.*, l.pipeline, l.employer, l.title FROM drafts d JOIN leads l ON l.id=d.lead_id WHERE d.id=?", (draft_id,)).fetchone())
+            row = self.row(connection.execute("SELECT d.*, l.pipeline, l.employer, l.title, l.source_kind FROM drafts d JOIN leads l ON l.id=d.lead_id WHERE d.id=?", (draft_id,)).fetchone())
+            return row | {"is_demo":row["source_kind"] == "demo"} if row else None
 
     def dashboard(self, day: str | None = None) -> dict[str, Any]:
         with self.connect() as connection:
@@ -463,7 +494,7 @@ class Store:
                 "freelance_qualified": count("SELECT COUNT(*) FROM leads WHERE pipeline='freelance' AND status='qualified'"),
                 "drafts": count("SELECT COUNT(*) FROM drafts WHERE state='draft'"),
                 "approved": count("SELECT COUNT(*) FROM drafts WHERE state='approved'"),
-                "accepted_demo": count(f"SELECT COUNT(*) FROM outbound WHERE state='accepted'{accepted_filter}", accepted_args),
+                "accepted_demo": count(f"SELECT COUNT(*) FROM outbound WHERE state='accepted' AND provider_message_id LIKE 'demo-%'{accepted_filter}", accepted_args),
                 "live_sends": live_sends,
                 "draft_count": count("SELECT COUNT(*) FROM drafts WHERE state IN ('draft', 'approved')"),
                 "live_sends_enabled": False,

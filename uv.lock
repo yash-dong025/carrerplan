@@ -82,7 +82,6 @@ source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
     { name = "pydantic" },
-    { name = "streamlit" },
     { name = "uvicorn", extra = ["standard"] },
 ]
 
@@ -91,6 +90,9 @@ gmail = [
     { name = "google-api-python-client" },
     { name = "google-auth-httplib2" },
     { name = "google-auth-oauthlib" },
+]
+legacy-dashboard = [
+    { name = "streamlit" },
 ]
 test = [
     { name = "httpx" },
@@ -106,10 +108,10 @@ requires-dist = [
     { name = "httpx", marker = "extra == 'test'", specifier = ">=0.26,<1" },
     { name = "pydantic", specifier = ">=2.5,<3" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=9.0.3,<10" },
-    { name = "streamlit", specifier = ">=1.32,<2" },
+    { name = "streamlit", marker = "extra == 'legacy-dashboard'", specifier = ">=1.32,<2" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.27,<1" },
 ]
-provides-extras = ["test", "gmail"]
+provides-extras = ["test", "gmail", "legacy-dashboard"]
 
 [[package]]
 name = "certifi"

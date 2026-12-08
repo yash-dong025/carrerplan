@@ -11,12 +11,12 @@ dependencies = [
   "fastapi>=0.110,<1",
   "pydantic>=2.5,<3",
   "uvicorn[standard]>=0.27,<1",
-  "streamlit>=1.32,<2",
 ]
 
 [project.optional-dependencies]
 test = ["httpx>=0.26,<1", "pytest>=9.0.3,<10"]
 gmail = ["google-api-python-client>=2.150,<3", "google-auth-oauthlib>=1.2.1,<2", "google-auth-httplib2>=0.2,<1"]
+legacy-dashboard = ["streamlit>=1.32,<2"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
@@ -24,3 +24,7 @@ testpaths = ["tests"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.data-files]
+"share/careerpilot/frontend" = ["frontend/*.html", "frontend/*.css", "frontend/*.js"]
+"share/careerpilot/fixtures" = ["fixtures/demo.json"]

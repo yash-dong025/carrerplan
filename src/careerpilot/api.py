@@ -4,9 +4,12 @@ import secrets
 import platform
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ConfigDict, field_validator
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from .workspace import bundle, list_records, preferences
 
 from .config import DEFAULT_DEMO_API_TOKEN, api_token
 from .service import CareerPilotService, DomainError
@@ -34,6 +37,75 @@ class SettingsUpdate(BaseModel):
     jobs_pause: bool | None = None
     freelance_pause: bool | None = None
     timezone: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+class LeadCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    pipeline: Literal["jobs", "freelance"]
+    title: str = Field(min_length=1,max_length=200)
+    employer: str = Field(min_length=1,max_length=200)
+    source_url: str = Field(min_length=1,max_length=2048)
+    geography: str = Field(default="",max_length=200)
+    evidence: str = Field(default="Owner-added source; verify before contact.",max_length=4000)
+    contact_email: str | None = Field(default=None,max_length=254)
+    contact_verified: bool = False
+
+    @field_validator("title", "employer")
+    @classmethod
+    def nonblank(cls,value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be blank")
+        return value.strip()
+
+
+class DraftUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    recipient: str | None = Field(default=None,min_length=1,max_length=254)
+    subject: str | None = Field(default=None,min_length=1,max_length=300)
+    body: str | None = Field(default=None,min_length=1,max_length=20000)
+
+    @field_validator("recipient","subject","body")
+    @classmethod
+    def nonblank(cls,value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("must not be blank")
+        return value
+
+
+class ApprovalRequest(BaseModel):
+    expected_revision: int = Field(ge=1)
+
+
+class PostCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    url: str = Field(min_length=1,max_length=2048)
+    text: str = Field(min_length=1,max_length=10000)
+    author: str = Field(default="Owner-curated post",max_length=200)
+
+
+class PortfolioCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    url: str = Field(min_length=1,max_length=2048)
+    name: str = Field(min_length=1,max_length=200)
+    description: str = Field(default="",max_length=4000)
+    approved_facts: list[str] = Field(default_factory=list,max_length=40)
+    languages: list[str] = Field(default_factory=list,max_length=30)
+
+    @field_validator("approved_facts","languages")
+    @classmethod
+    def bounded_items(cls,values: list[str]) -> list[str]:
+        if any(not item.strip() or len(item)>1000 for item in values):
+            raise ValueError("items must contain 1 to 1000 characters")
+        return values
+
+
+class PreferencesUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    jobs_daily_cap: int | None = Field(default=None,ge=0,le=15,strict=True)
+    freelance_daily_cap: int | None = Field(default=None,ge=0,le=15,strict=True)
+    auto_jobs_requested: bool | None = None
+    auto_freelance_requested: bool | None = None
+    live_enabled: Literal[False] | None = None
 
 
 class CommandRequest(BaseModel):
@@ -129,8 +201,10 @@ def get_run(run_id: str) -> dict[str, Any]:
 
 @app.get("/v1/dashboard", dependencies=V1_AUTH)
 def get_dashboard(day: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")) -> dict[str, Any]:
-    result = service.store.dashboard(day)
-    return result
+    try:
+        return service.store.dashboard(day)
+    except (ValueError, OverflowError, ZoneInfoNotFoundError):
+        raise HTTPException(422,detail={"error":"invalid calendar day or timezone"}) from None
 
 
 @app.get("/v1/session", dependencies=MAC_SESSION_AUTH)
@@ -147,8 +221,10 @@ def put_session(request: SessionUpdate) -> dict[str, Any]:
 def start_session() -> dict[str, Any]:
     try:
         session = service.start_session()
+        if session.get("idempotent_replay"):
+            return {**session,"platform":"mac","live_sends_enabled":False}
         immediate = service.run_session(["jobs", "freelance", "inbox"], f"session-start-{session['revision']}")
-        return {**session, **immediate, "platform": "mac", "live_sends_enabled": False}
+        return {**immediate["session"], **immediate, "platform": "mac", "live_sends_enabled": False}
     except DomainError as error:
         raise handle(error)
 
@@ -197,9 +273,9 @@ def get_drafts(state: str | None = None) -> list[dict[str, Any]]:
 
 
 @app.post("/v1/drafts/{draft_id}/approve", dependencies=V1_AUTH)
-def approve_draft(draft_id: str) -> dict[str, Any]:
+def approve_draft(draft_id: str, request: ApprovalRequest | None = None) -> dict[str, Any]:
     try:
-        return service.approve(draft_id)
+        return service.approve(draft_id, request.expected_revision if request else None)
     except DomainError as error:
         raise handle(error)
 
@@ -227,7 +303,10 @@ def get_settings() -> dict[str, Any]:
 
 @app.put("/v1/settings", dependencies=V1_AUTH)
 def put_settings(request: SettingsUpdate) -> dict[str, Any]:
-    return service.store.update_settings(request.model_dump(exclude_none=True))
+    try:
+        return service.store.update_settings(request.model_dump(exclude_none=True))
+    except ValueError as error:
+        raise HTTPException(422,detail={"error":str(error)}) from None
 
 
 @app.post("/v1/control/pause", dependencies=V1_AUTH)
@@ -255,7 +334,10 @@ def get_profile() -> dict[str, Any]:
 
 @app.put("/v1/profile", dependencies=V1_AUTH)
 def put_profile(request: ProfileUpdate) -> dict[str, Any]:
-    return service.update_profile(request.model_dump(exclude_none=True))
+    values = request.model_dump(exclude_unset=True)
+    if any(value is None and key not in {'location','graduation_year'} for key,value in values.items()):
+        raise HTTPException(422, detail={'error': 'Only location and graduation year can be cleared to null'})
+    return service.update_profile(values)
 
 
 @app.get("/v1/profile/resumes", dependencies=V1_AUTH)
@@ -291,3 +373,117 @@ def gmail_connection_status() -> dict[str, Any]:
 
     status = GmailAdapter().status()
     return {"state": status["state"], "reason": status.get("reason", ""), "live_send_enabled": False}
+
+
+@app.get("/v1/workspace", dependencies=V1_AUTH)
+def get_workspace(day: str | None = Query(default=None,pattern=r"^\d{4}-\d{2}-\d{2}$")) -> dict[str,Any]:
+    try:
+        return bundle(service,day)
+    except (ValueError,OverflowError,ZoneInfoNotFoundError):
+        raise HTTPException(422,detail={"error":"invalid calendar day or timezone"}) from None
+
+
+@app.get("/v1/preferences", dependencies=V1_AUTH)
+def get_preferences() -> dict[str,Any]:
+    return preferences(service.store)
+
+
+@app.put("/v1/preferences", dependencies=V1_AUTH)
+def put_preferences(request: PreferencesUpdate) -> dict[str,Any]:
+    try:
+        return service.update_preferences(request.model_dump(exclude_none=True))
+    except DomainError as error:
+        raise handle(error)
+
+
+@app.get("/v1/inbox", dependencies=V1_AUTH)
+def get_inbox() -> list[dict[str,Any]]:
+    return list_records(service.store,"inbound_events")
+
+
+@app.get("/v1/runs", dependencies=V1_AUTH)
+def list_runs() -> list[dict[str,Any]]:
+    return list_records(service.store,"runs")
+
+
+@app.post("/v1/leads", dependencies=V1_AUTH)
+def create_lead(request: LeadCreate) -> dict[str,Any]:
+    try:
+        return service.create_lead(request.model_dump())
+    except DomainError as error:
+        raise handle(error)
+
+
+@app.post("/v1/leads/{lead_id}/draft", dependencies=V1_AUTH)
+def create_lead_draft(lead_id: str) -> dict[str,Any]:
+    try:
+        return service.create_draft(lead_id)
+    except DomainError as error:
+        raise handle(error)
+
+
+@app.patch("/v1/drafts/{draft_id}", dependencies=V1_AUTH)
+def edit_draft(draft_id: str,request: DraftUpdate) -> dict[str,Any]:
+    try:
+        return service.edit_draft(draft_id,request.model_dump(exclude_none=True))
+    except DomainError as error:
+        raise handle(error)
+
+
+@app.post("/v1/drafts/{draft_id}/reject", dependencies=V1_AUTH)
+def reject_draft(draft_id: str) -> dict[str,Any]:
+    try:
+        return service.edit_draft(draft_id,{},reject=True)
+    except DomainError as error:
+        raise handle(error)
+
+
+@app.get("/v1/posts", dependencies=V1_AUTH)
+def get_posts() -> list[dict[str,Any]]:
+    return list_records(service.store,"posts")
+
+
+@app.post("/v1/posts", dependencies=V1_AUTH)
+def create_post(request: PostCreate) -> dict[str,Any]:
+    try:
+        return service.add_curated("posts",request.model_dump())
+    except DomainError as error:
+        raise handle(error)
+
+
+@app.get("/v1/portfolio", dependencies=V1_AUTH)
+def get_portfolio() -> list[dict[str,Any]]:
+    return list_records(service.store,"portfolio")
+
+
+@app.post("/v1/portfolio", dependencies=V1_AUTH)
+def create_portfolio(request: PortfolioCreate) -> dict[str,Any]:
+    try:
+        return service.add_curated("portfolio",request.model_dump())
+    except DomainError as error:
+        raise handle(error)
+
+
+@app.post("/v1/resumes", dependencies=V1_AUTH)
+async def upload_resume(request: Request) -> dict[str,Any]:
+    if request.headers.get("content-type", "").split(";",1)[0].strip().lower() != "application/pdf":
+        raise HTTPException(415,detail={"error":"Content-Type must be application/pdf"})
+    length = request.headers.get("content-length")
+    if length:
+        try:
+            declared = int(length)
+        except ValueError:
+            raise HTTPException(422,detail={"error":"invalid Content-Length"}) from None
+        if declared < 0:
+            raise HTTPException(422,detail={"error":"invalid Content-Length"})
+        if declared > 10 * 1024 * 1024:
+            raise HTTPException(413,detail={"error":"resume exceeds 10 MiB limit"})
+    content = bytearray()
+    async for chunk in request.stream():
+        if len(content) + len(chunk) > 10 * 1024 * 1024:
+            raise HTTPException(413,detail={"error":"resume exceeds 10 MiB limit"})
+        content.extend(chunk)
+    try:
+        return service.upload_resume(bytes(content))
+    except DomainError as error:
+        raise handle(error)

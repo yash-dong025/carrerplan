@@ -1,24 +1,41 @@
-# CareerPilot local-first MVP
+# CareerPilot — local career workspace
 
-Offline demo path: fixture leads and inbox events load into SQLite, dry-runs create drafts, owner approval binds exact draft content, and demo enqueue returns a synthetic receipt. No external provider sends occur in default mode.
+A custom browser dashboard with a FastAPI backend, durable SQLite state, and Mac Work Sessions. Jobs, internships, freelance leads, drafts, inbox, LinkedIn, portfolio, and preferences share one local API. External sending remains disabled during development.
 
 ## Run
 
 ```bash
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install -e '.[test]'
-uvicorn careerpilot.api:app --reload
-streamlit run dashboard/app.py
+uv sync --extra test --extra gmail
+uv run python -m careerpilot
 ```
 
-Run tests with `python -m pytest -q`. Set `CAREERPILOT_MODE=live` only after a real adapter and owner review are added; current live enqueue remains blocked.
+Open **http://127.0.0.1:8787**. Select the demo workspace to try synthetic records, or enter your configured `CAREERPILOT_API_TOKEN`. The token stays in the browser tab's session storage. Use `--port 8788` or `CAREERPILOT_PORT` if the default port is occupied. The server binds only to loopback. `.env` settings load at startup.
+
+Run tests with `uv run --extra test pytest -q`. No network calls or real mail occur in automated tests. Live sending remains blocked even if a preference requests automation. Demo receipts are synthetic, not delivery confirmations.
 
 ## v1 Mac Work Session
 
-Run API and dashboard on Mac localhost. In dashboard, set interval, select **Start**, and Work Session immediately checks jobs, freelance leads, and inbox. It repeats only while Mac and worker process stay awake. **Pause** blocks new session runs and outbound sends. Restart returns session to Idle while SQLite preserves prior runs. `python -m careerpilot.session_worker` runs interval ticks; use `--once` for a single due check. Uncertain outbound records become `unknown` and require provider reconciliation before retry.
+In the dashboard, set an interval and select **Start Work**. Jobs, freelance, and inbox pipelines run immediately and repeat while Mac and server remain awake. One background scheduler runs inside the local server; no extra worker command is needed. **Pause Work** blocks new work and outbound attempts. Restart returns session to Idle and retains prior results. Uncertain outbound records stay blocked pending provider evidence.
 
-Native Mac and Android apps, private phone access, offline cache, Gmail live transport, and always-on hosting are future phases. See [FUTURE_ROADMAP.md](FUTURE_ROADMAP.md) and [API.md](API.md). Existing Docker/VPS files are optional future artifacts; v1 does not activate them.
+## Working views and sources
+
+- Overview: actual stored counts, run receipts, recent activity, and next run. Daily caps are editable in Settings.
+- Jobs / Freelance: filter, search, inspect provenance, add a manual lead, and prepare a draft from verified contact details.
+- Drafts: edit exact recipient/subject/body, invalidate prior approval on edit, approve, reject, and simulate a provider receipt. Paused work and quota limits remain authoritative.
+- Inbox: synthetic work-thread examples plus explicitly tracked Gmail metadata. Add a Gmail thread ID and sync only those threads; message bodies and unrelated inbox mail are not imported. Classification is a review hint and never sends a reply.
+- LinkedIn: save a URL and pasted post text; manual handoff only.
+- GitHub: import public repository metadata read-only, preview it, and save approved portfolio facts. No repository writes.
+- Settings: edit factual profile fields, upload a PDF to private storage, select a resume version, set daily caps, and save automation preferences. Live sending remains disabled.
+
+All local/manual records persist in SQLite. Current automated discovery runners use clearly labelled fixtures. Manual lead entry and public GitHub import work without search-provider credentials. Real job-feed discovery and automatic Gmail outreach are not advertised as active.
+
+Read-only Gmail authorization setup: [doc/GMAIL_SETUP.md](doc/GMAIL_SETUP.md). A connected account is separate from demo pipeline data. Network reads run only after an explicit connector action.
+
+Native Mac and Android apps, private phone access, offline cache, Gmail live transport, and always-on hosting are future phases. See [FUTURE_ROADMAP.md](FUTURE_ROADMAP.md) and [API.md](API.md). Existing Docker/VPS and legacy Streamlit files are retained as optional artifacts; the primary local app uses neither. The legacy dashboard requires the `legacy-dashboard` dependency extra.
+
+## Existing automation handover
+
+Keep existing ChatGPT/n8n sending automations unchanged during local testing. Before activating CareerPilot live sends, pause the old sender, preserve its contact history, and import/review suppression and prior-contact records. Reconcile uncertain provider results before any retry. Run one owner-selected test recipient through exact preview and approval, then enable each pipeline separately. Do not run two outbound systems for the same recipients. Current code does not activate live sending.
 
 Import `n8n/jobs.json`, `n8n/freelance.json`, and `n8n/inbox.json` into n8n. Workflows are inactive, use loopback API calls, and contain no credentials. Update schedule nodes if owner changes local slots; API run idempotency keys prevent duplicate slots.
 
